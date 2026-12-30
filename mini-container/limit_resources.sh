@@ -1,14 +1,23 @@
-#!/bin/bash
-CONTAINER_PID=$1
-CGROUP_NAME=mini_container
+#!/usr/bin/env bash
+set -euo pipefail
 
-sudo mkdir -p /sys/fs/cgroup/$CGROUP_NAME
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 <container-pid>"
+    exit 1
+fi
+
+CONTAINER_PID="$1"
+CGROUP_DIR="/sys/fs/cgroup/mini_container"
+
+sudo mkdir -p "$CGROUP_DIR"
 
 # Limit memory to 100MB
-echo $((100*1024*1024)) | sudo tee /sys/fs/cgroup/$CGROUP_NAME/memory.max
+echo $((100 * 1024 * 1024)) | sudo tee "$CGROUP_DIR/memory.max" >/dev/null
 
-# Limit CPU (50% usage)
-echo 50000 | sudo tee /sys/fs/cgroup/$CGROUP_NAME/cpu.max
+# Limit CPU to 50% of one core (50ms quota / 100ms period)
+echo "50000 100000" | sudo tee "$CGROUP_DIR/cpu.max" >/dev/null
 
-# Attach process to cgroup
-echo $CONTAINER_PID | sudo tee /sys/fs/cgroup/$CGROUP_NAME/cgroup.procs
+# Attach process to the single cgroup v2 directory
+echo "$CONTAINER_PID" | sudo tee "$CGROUP_DIR/cgroup.procs" >/dev/null
+
+echo "Applied CPU=50% and Memory=100MB to PID $CONTAINER_PID in $CGROUP_DIR"
