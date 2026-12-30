@@ -1,4 +1,2 @@
 #!/bin/sh
-
-python3 /app/app.py & echo $! > /app/app.pid
-python3 /app/agent.py
+exec python3 -u /app/agent.py
