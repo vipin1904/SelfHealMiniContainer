@@ -1,61 +1,67 @@
 #!/usr/bin/env python3
 """
-Self-Healing Agent
-- Samples CPU/memory/network
-- Predicts next-step trend (linear extrapolation)
-- Exposes Prometheus metrics at /metrics
-- Emits webhook events for actions and alerts
+Self-Healing Monitoring Agent
+- Monitors a specific target process (NOT the whole host/system)
+- Predicts next-step CPU/memory trend via linear extrapolation
+- Exposes Prometheus metrics on /metrics
+- Sends optional webhook events to a controller
+- Restarts the managed app when APP_CMD is configured
 
-Requirements:
-  pip install psutil prometheus_client requests flask
-Environment:
-  TARGET_PID - PID to manage (default 1)
-  AGENT_WEBHOOK - optional webhook URL to notify control-plane
-  ACTION_COOLDOWN - seconds (default 30)
-  CPU_THRESHOLD - fractional (default 0.90)
-  MEM_THRESHOLD - fractional (default 0.90)
-  METRICS_PORT - prometheus HTTP port (default 9100)
+Environment variables:
+  APP_CMD         - command to start and supervise (e.g. "python3 /app/app.py")
+  TARGET_PID      - existing PID to monitor if APP_CMD is not set
+  MEM_LIMIT_MB    - RSS limit in MB for fraction calculation (default: 200)
+  CPU_THRESHOLD   - CPU fraction threshold (default: 0.90)
+  MEM_THRESHOLD   - memory fraction threshold (default: 0.90)
+  SAMPLE_INTERVAL - seconds between samples (default: 2.0)
+  WINDOW_SIZE     - rolling window length (default: 12)
+  ACTION_COOLDOWN - seconds between corrective actions (default: 30)
+  AGENT_WEBHOOK   - optional webhook URL for events
+  METRICS_PORT    - Prometheus metrics HTTP port (default: 9100)
 """
 
 import os
-import time
-import threading
+import shlex
 import signal
+import subprocess
+import threading
+import time
+
 import psutil
 import requests
-import statistics
-from prometheus_client import start_http_server, Gauge
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from prometheus_client import Gauge, start_http_server
 
-# CONFIG via env / default
 SAMPLE_INTERVAL = float(os.environ.get("SAMPLE_INTERVAL", "2.0"))
 WINDOW_SIZE = int(os.environ.get("WINDOW_SIZE", "12"))
 CPU_THRESHOLD = float(os.environ.get("CPU_THRESHOLD", "0.90"))
 MEM_THRESHOLD = float(os.environ.get("MEM_THRESHOLD", "0.90"))
+MEM_LIMIT_MB = float(os.environ.get("MEM_LIMIT_MB", "200"))
 ACTION_COOLDOWN = float(os.environ.get("ACTION_COOLDOWN", "30"))
 WEBHOOK = os.environ.get("AGENT_WEBHOOK", "")
-TARGET_PID = int(os.environ.get("TARGET_PID", "1"))
+APP_CMD = os.environ.get("APP_CMD", "").strip()
+TARGET_PID_ENV = os.environ.get("TARGET_PID", "").strip()
 METRICS_PORT = int(os.environ.get("METRICS_PORT", "9100"))
 
-# PROMETHEUS METRICS
-g_cpu_current = Gauge('selfheal_cpu_frac', 'Current CPU fraction (0..1)')
-g_mem_current = Gauge('selfheal_mem_frac', 'Current memory fraction (0..1)')
-g_cpu_pred = Gauge('selfheal_cpu_pred_frac', 'Predicted CPU fraction (0..1)')
-g_mem_pred = Gauge('selfheal_mem_pred_frac', 'Predicted mem fraction (0..1)')
-g_actions_total = Gauge('selfheal_actions_total', 'Number of corrective actions executed')
+g_cpu_current = Gauge("selfheal_cpu_frac", "Target process CPU fraction")
+g_mem_current = Gauge("selfheal_mem_frac", "Target process memory fraction vs MEM_LIMIT_MB")
+g_cpu_pred = Gauge("selfheal_cpu_pred_frac", "Predicted CPU fraction")
+g_mem_pred = Gauge("selfheal_mem_pred_frac", "Predicted memory fraction")
+g_actions_total = Gauge("selfheal_actions_total", "Number of corrective actions executed")
+
 
 class RollingWindow:
     def __init__(self, size):
         self.size = size
         self.buf = []
 
-    def add(self, x):
-        self.buf.append(x)
+    def add(self, value):
+        self.buf.append(value)
         if len(self.buf) > self.size:
             self.buf.pop(0)
 
     def values(self):
         return list(self.buf)
+
 
 def post_event(payload):
     if not WEBHOOK:
@@ -65,52 +71,99 @@ def post_event(payload):
     except Exception:
         pass
 
+
 def linear_predict(values):
     if len(values) < 2:
         return values[-1] if values else 0.0
     n = len(values)
-    x = list(range(n))
-    y = values
-    x_mean = sum(x)/n
-    y_mean = sum(y)/n
-    num = sum((xi - x_mean)*(yi - y_mean) for xi, yi in zip(x,y))
-    den = sum((xi - x_mean)**2 for xi in x)
-    slope = 0 if den == 0 else (num / den)
-    prediction = y[-1] + slope
-    return max(0.0, prediction)
+    x_mean = (n - 1) / 2.0
+    y_mean = sum(values) / n
+    num = sum((i - x_mean) * (y - y_mean) for i, y in enumerate(values))
+    den = sum((i - x_mean) ** 2 for i in range(n))
+    slope = 0.0 if den == 0 else num / den
+    return max(0.0, values[-1] + slope)
 
-class Monitor:
-    def __init__(self, interval=SAMPLE_INTERVAL, window=WINDOW_SIZE):
-        self.interval = interval
-        self.window = window
-        self.cpu_w = RollingWindow(window)
-        self.mem_w = RollingWindow(window)
-        self.last_net = psutil.net_io_counters()
-        self.net_w = RollingWindow(window)
+
+class TargetManager:
+    """Owns the monitored process: either a supervised subprocess or an external PID."""
+
+    def __init__(self, app_cmd="", target_pid=None):
+        self.app_cmd = app_cmd
+        self.external_pid = target_pid
+        self.proc = None
+        self.ps = None
+        self.lock = threading.Lock()
+
+        if self.app_cmd:
+            self._start_locked()
+        elif self.external_pid is not None:
+            self.ps = psutil.Process(self.external_pid)
+            self.ps.cpu_percent(interval=None)
+        else:
+            raise ValueError("Set APP_CMD to supervise a process, or TARGET_PID to monitor an existing PID.")
+
+    def _start_locked(self):
+        args = shlex.split(self.app_cmd)
+        self.proc = subprocess.Popen(args)
+        self.ps = psutil.Process(self.proc.pid)
+        self.ps.cpu_percent(interval=None)
+        print(f"[manager] started '{self.app_cmd}' (pid={self.proc.pid})", flush=True)
 
     def sample(self):
-        cpu = psutil.cpu_percent(interval=None) / 100.0
-        vm = psutil.virtual_memory()
-        mem = vm.used / vm.total if vm.total else 0.0
-        net = psutil.net_io_counters()
-        sent_per_s = (net.bytes_sent - self.last_net.bytes_sent) / max(self.interval, 1e-6)
-        recv_per_s = (net.bytes_recv - self.last_net.bytes_recv) / max(self.interval, 1e-6)
-        self.last_net = net
+        with self.lock:
+            if self.proc is not None and self.proc.poll() is not None:
+                return None, f"exited with code {self.proc.returncode}"
+            if self.ps is None:
+                return None, "no target process"
+            try:
+                cpu = self.ps.cpu_percent(interval=None) / 100.0
+                rss_bytes = self.ps.memory_info().rss
+                mem = rss_bytes / (MEM_LIMIT_MB * 1024 * 1024)
+                return {"cpu": cpu, "mem": mem, "rss_mb": rss_bytes / (1024 * 1024), "pid": self.ps.pid}, None
+            except psutil.NoSuchProcess:
+                return None, "process disappeared"
 
-        self.cpu_w.add(cpu)
-        self.mem_w.add(mem)
-        self.net_w.add((sent_per_s + recv_per_s) / 2.0)
+    def throttle_nice(self, inc=5):
+        with self.lock:
+            if self.ps is None:
+                return False, "no target process"
+            try:
+                old = self.ps.nice()
+                new = min(19, old + inc)
+                self.ps.nice(new)
+                return True, f"nice {old}->{new}"
+            except Exception as exc:
+                return False, str(exc)
 
-        g_cpu_current.set(cpu)
-        g_mem_current.set(mem)
-        return {"cpu": cpu, "mem": mem, "net": (sent_per_s + recv_per_s) / 2.0}
+    def restart(self, graceful_timeout=5):
+        with self.lock:
+            if self.ps is not None:
+                try:
+                    self.ps.send_signal(signal.SIGTERM)
+                    _, alive = psutil.wait_procs([self.ps], timeout=graceful_timeout)
+                    for proc in alive:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                except psutil.NoSuchProcess:
+                    pass
+                except Exception as exc:
+                    return False, str(exc)
 
-    def windows(self):
-        return self.cpu_w.values(), self.mem_w.values(), self.net_w.values()
+            if self.app_cmd:
+                time.sleep(1)
+                self._start_locked()
+                return True, f"restarted (pid={self.proc.pid})"
 
-class Executor:
+            return False, "stopped external PID (set APP_CMD to enable automatic restart)"
+
+
+class Agent:
     def __init__(self):
-        self.last_action_ts = 0
+        target_pid = int(TARGET_PID_ENV) if TARGET_PID_ENV else None
+        self.manager = TargetManager(app_cmd=APP_CMD, target_pid=target_pid)
+        self.cpu_w = RollingWindow(WINDOW_SIZE)
+        self.mem_w = RollingWindow(WINDOW_SIZE)
+        self.last_action_ts = 0.0
         self.actions_count = 0
 
     def cooldown_ok(self):
@@ -122,84 +175,59 @@ class Executor:
         g_actions_total.set(self.actions_count)
         post_event({"event": "action", "action": name, "detail": detail, "ts": time.time()})
 
-    def throttle_nice(self, pid=TARGET_PID, inc=5):
-        try:
-            p = psutil.Process(pid)
-            old = p.nice()
-            p.nice(old + inc)
-            self.record_action("throttle_nice", {"pid": pid, "old": old, "new": p.nice()})
-            return True, f"nice {old}->{p.nice()}"
-        except Exception as e:
-            return False, str(e)
+    def step(self):
+        sample, err = self.manager.sample()
+        if err:
+            print(f"[monitor] target issue: {err}", flush=True)
+            if self.manager.app_cmd:
+                ok, msg = self.manager.restart()
+                self.record_action("restart_on_exit", {"reason": err, "ok": ok, "msg": msg})
+                self.cpu_w.buf.clear()
+                self.mem_w.buf.clear()
+            return
 
-    def restart(self, pid=TARGET_PID, graceful_timeout=5):
-        try:
-            p = psutil.Process(pid)
-        except psutil.NoSuchProcess:
-            return False, "no process"
-        try:
-            p.send_signal(signal.SIGTERM)
-            gone, alive = psutil.wait_procs([p], timeout=graceful_timeout)
-            if alive:
-                for a in alive:
-                    a.kill()
-            self.record_action("restart", {"pid": pid})
-            return True, "restarted"
-        except Exception as e:
-            return False, str(e)
+        cpu = sample["cpu"]
+        mem = sample["mem"]
+        self.cpu_w.add(cpu)
+        self.mem_w.add(mem)
+        g_cpu_current.set(cpu)
+        g_mem_current.set(mem)
 
-class Agent:
-    def __init__(self):
-        self.monitor = Monitor()
-        self.exec = Executor()
-        self.running = True
-
-    def evaluate(self):
-        cpu_vals, mem_vals, _ = self.monitor.windows()
-        cpu_pred = linear_predict(cpu_vals)
-        mem_pred = linear_predict(mem_vals)
-
+        cpu_pred = linear_predict(self.cpu_w.values())
+        mem_pred = linear_predict(self.mem_w.values())
         g_cpu_pred.set(cpu_pred)
         g_mem_pred.set(mem_pred)
 
-        post_event({"event":"metrics_snapshot", "cpu_vals": cpu_vals, "mem_vals": mem_vals, "cpu_pred": cpu_pred, "mem_pred": mem_pred, "ts": time.time()})
+        print(
+            f"[monitor] pid={sample['pid']} cpu={cpu:.2f} rss={sample['rss_mb']:.1f}MB "
+            f"(cpu_pred={cpu_pred:.2f} mem_pred={mem_pred:.2f})",
+            flush=True,
+        )
 
-        actions = []
-        if self.exec.cooldown_ok():
-            if cpu_pred >= CPU_THRESHOLD:
-                ok, msg = self.exec.throttle_nice()
-                actions.append(("cpu_throttle_nice", ok, msg))
-            if mem_pred >= MEM_THRESHOLD:
-                ok, msg = self.exec.restart()
-                actions.append(("restart_for_mem", ok, msg))
-            if actions:
-                return actions
-        else:
-            post_event({"event":"cooldown", "since": time.time() - self.exec.last_action_ts})
-        return []
+        if not self.cooldown_ok():
+            return
+
+        if mem_pred >= MEM_THRESHOLD:
+            ok, msg = self.manager.restart()
+            self.record_action("restart_for_mem", {"ok": ok, "msg": msg, "mem_pred": mem_pred})
+            self.cpu_w.buf.clear()
+            self.mem_w.buf.clear()
+            print(f"[agent] restart_for_mem: {ok} ({msg})", flush=True)
+        elif cpu_pred >= CPU_THRESHOLD:
+            ok, msg = self.manager.throttle_nice()
+            self.record_action("throttle_nice", {"ok": ok, "msg": msg, "cpu_pred": cpu_pred})
+            print(f"[agent] throttle_nice: {ok} ({msg})", flush=True)
 
     def run(self):
-        # start prometheus metrics server
         start_http_server(METRICS_PORT)
-
-        def sampler():
-            while self.running:
-                sample = self.monitor.sample()
-                print(f"[monitor] cpu={sample['cpu']:.3f} mem={sample['mem']:.3f} net={sample['net']:.1f}")
-                time.sleep(self.monitor.interval)
-
-        t = threading.Thread(target=sampler, daemon=True)
-        t.start()
-
+        print(f"[agent] Prometheus metrics listening on :{METRICS_PORT}/metrics", flush=True)
         try:
             while True:
-                time.sleep(self.monitor.interval)
-                acts = self.evaluate()
-                if acts:
-                    print(f"[agent] actions={acts}")
+                time.sleep(SAMPLE_INTERVAL)
+                self.step()
         except KeyboardInterrupt:
-            self.running = False
-            print("Agent stopped")
+            print("[agent] stopping", flush=True)
+
 
 if __name__ == "__main__":
     Agent().run()
